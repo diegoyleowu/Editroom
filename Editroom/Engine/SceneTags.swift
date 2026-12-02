@@ -300,9 +300,12 @@ final class SceneTagStore: ObservableObject {
         // What Apple Intelligence sees in a few frames: vehicles, expressions, actions and moods that
         // Vision's fixed labels miss, especially in close-ups ("car", "laughter", "jumping").
         let pickCount = min(frames.count, min(6, max(2, Int(duration / 3))))
-        let pickIndices = Array(Set((0..<pickCount).map { i in
-            min(frames.count - 1, Int((Double(i) + 0.5) * Double(frames.count) / Double(pickCount)))
-        })).sorted()
+        var pickSet = Set<Int>()
+        for i in 0..<pickCount {
+            let idx = min(frames.count - 1, Int((Double(i) + 0.5) * Double(frames.count) / Double(pickCount)))
+            pickSet.insert(idx)
+        }
+        let pickIndices = pickSet.sorted()
         var described: [(Double, [String])] = []
         for idx in pickIndices {
             let f = frames[idx]
@@ -316,21 +319,7 @@ final class SceneTagStore: ObservableObject {
     /// Up to a dozen keywords for a frame from Apple's on-device model (macOS 27 with Apple Intelligence
     /// that can see images); nil where it can't.
     nonisolated static func describe(_ image: CGImage) async -> [String]? {
-        #if canImport(FoundationModels)
-        if #available(macOS 27.0, *) {
-            let model = SystemLanguageModel.default
-            guard model.isAvailable, model.capabilities.contains(.vision) else { return nil }
-            let session = LanguageModelSession(instructions: """
-                You label video frames for search. Reply with one line: up to 12 short comma-separated keywords \
-                for the place, vehicles, objects, activity and people's expressions. Plain words, no sentences.
-                """)
-            guard let reply = try? await session.respond(to: Prompt { "Keywords for this frame:"; Attachment(image) }) else { return nil }
-            let words = reply.content.lowercased().split(separator: ",").map {
-                $0.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-            }.filter { !$0.isEmpty && $0.count <= 30 && $0.split(separator: " ").count <= 3 }
-            return words.isEmpty ? nil : Array(words.prefix(12))
-        }
-        #endif
+        // Vision capabilities (`SystemLanguageModel.capabilities` / `Attachment`) require the macOS 27 SDK.
         return nil
     }
 
