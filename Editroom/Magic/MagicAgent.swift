@@ -10,23 +10,36 @@ final class MagicAgent: ObservableObject {
     static let shared = MagicAgent()
 
     enum Kind: String, CaseIterable, Identifiable {
-        case claude, chatgpt
+        case claude, chatgpt, gemini
         var id: String { rawValue }
-        var name: String { self == .claude ? "Claude" : "ChatGPT" }
+        var name: String {
+            switch self {
+            case .claude: "Claude"
+            case .chatgpt: "ChatGPT"
+            case .gemini: "Gemini"
+            }
+        }
     }
 
     /// The Magic popover's tabs: an AI, or the built-in cut on this Mac.
     enum Tab: String, CaseIterable, Identifiable {
-        case claude, chatgpt, local
+        case claude, chatgpt, gemini, local
         var id: String { rawValue }
-        var kind: Kind? { self == .claude ? .claude : self == .chatgpt ? .chatgpt : nil }
+        var kind: Kind? {
+            switch self {
+            case .claude: .claude
+            case .chatgpt: .chatgpt
+            case .gemini: .gemini
+            case .local: nil
+            }
+        }
         var name: String { kind?.name ?? "Local" }
     }
 
     /// What an AI said when it finished, shown under the Magic button.
     struct Note: Identifiable {
         let id = UUID()
-        /// Who made the edit: Claude or ChatGPT, or nil for Local.
+        /// Who made the edit: Claude, ChatGPT or Gemini, or nil for Local.
         let agent: Kind?
         let text: String
         /// It changed the timeline (so there's something to undo).
@@ -65,12 +78,14 @@ final class MagicAgent: ObservableObject {
     private var lastRun: (request: String, kind: Kind, pointers: MagicPointers)?
     /// From the AI's output: its last words, and whether it said it failed.
     private var lastMessage = ""
+    private var geminiMessageBuffer = ""
+    private var geminiSucceeded = false
     private var failure: String?
     private var startedServer = false
 
     /// The AIs on this Mac that Magic can use.
     /// Only the AIs connected in AI Agents (and only while AI Agents is on): Claude through the Claude
-    /// app or Claude Code, ChatGPT through Codex.
+    /// app or Claude Code, ChatGPT through Codex, Gemini through Gemini CLI.
     var available: [Kind] { Kind.allCases.filter { connected($0) && runnable($0) } }
 
     /// Connected in AI Agents (or from the Magic popover), with AI Agents on.
@@ -80,12 +95,21 @@ final class MagicAgent: ObservableObject {
         switch kind {
         case .claude: return c.states[.claude] == .connected || c.states[.claudeCode] == .connected
         case .chatgpt: return c.states[.chatgpt] == .connected
+        case .gemini: return c.states[.gemini] == .connected
         }
     }
 
-    /// The program Magic runs is on this Mac: Claude Code, or the Codex that comes with ChatGPT.
+    private func cli(for kind: Kind) -> URL? {
+        switch kind {
+        case .claude: return AgentConnect.shared.claudeCLI
+        case .chatgpt: return AgentConnect.shared.codexCLI
+        case .gemini: return AgentConnect.shared.geminiCLI
+        }
+    }
+
+    /// The program Magic runs is on this Mac: Claude Code, Codex, or Gemini CLI.
     func runnable(_ kind: Kind) -> Bool {
-        kind == .claude ? AgentConnect.shared.claudeCLI != nil : AgentConnect.shared.codexCLI != nil
+        cli(for: kind) != nil
     }
 
     /// The app (or its program) is on this Mac at all.
@@ -93,6 +117,7 @@ final class MagicAgent: ObservableObject {
         switch kind {
         case .claude: return AgentConnect.appURL(AgentConnect.claudeBundleID) != nil || AgentConnect.shared.claudeCLI != nil
         case .chatgpt: return AgentConnect.chatgptBundleIDs.contains { AgentConnect.appURL($0) != nil } || AgentConnect.shared.codexCLI != nil
+        case .gemini: return AgentConnect.shared.geminiCLI != nil
         }
     }
 
@@ -150,6 +175,14 @@ final class MagicAgent: ObservableObject {
                 return ModelOption(id: slug, name: name, efforts: efforts ?? ["low", "medium", "high", "xhigh"],
                                    defaultEffort: m?["default_reasoning_level"] as? String ?? "medium")
             }
+        case .gemini:
+            return [
+                ModelOption(id: "", name: "Auto", blurb: "Default", efforts: [], defaultEffort: ""),
+                ModelOption(id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", blurb: "Best edits", efforts: [], defaultEffort: ""),
+                ModelOption(id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", blurb: "Fast", efforts: [], defaultEffort: ""),
+                ModelOption(id: "gemini-3-pro-preview", name: "Gemini 3 Pro", blurb: "Preview", efforts: [], defaultEffort: ""),
+                ModelOption(id: "gemini-3-flash-preview", name: "Gemini 3 Flash", blurb: "Fast preview", efforts: [], defaultEffort: ""),
+            ]
         }
     }
 
@@ -401,8 +434,7 @@ final class MagicAgent: ObservableObject {
             log("MAGIC AI \(kind.rawValue) isn't connected")
             return
         }
-        let cli: URL? = kind == .claude ? AgentConnect.shared.claudeCLI : AgentConnect.shared.codexCLI
-        guard let cli else { return }
+        guard let cli = cli(for: kind) else { return }
         self.model = model
         // What they're pointing at, before Magic locks the window and clears the selection.
         let pointers = given ?? MagicPointers.now(model)
@@ -429,7 +461,7 @@ final class MagicAgent: ObservableObject {
             draft = d
             status = "\(kind.name) is thinking"
             // The thinking show, driven by its tool calls (see MCPHandler).
-            MagicThinking.begin(model: model, name: kind.name, color: MCPTools.color(for: kind == .claude ? "Claude" : "ChatGPT"))
+            MagicThinking.begin(model: model, name: kind.name, color: MCPTools.color(for: kind.name))
             launch(kind, cli, url: "\(endpoint)?draft=\(d.token)", brief: Self.brief(request: request, project: model.project, pointers: pointers))
         }
     }
@@ -492,6 +524,9 @@ final class MagicAgent: ObservableObject {
         case .chatgpt:
             let out = await run(cli, ["login", "status"])
             return out.localizedCaseInsensitiveContains("logged in") && !out.localizedCaseInsensitiveContains("not logged in")
+        case .gemini:
+            // Gemini CLI authenticates via OAuth, GEMINI_API_KEY, or Vertex AI; let it run directly.
+            return true
         }
     }
 
@@ -500,7 +535,7 @@ final class MagicAgent: ObservableObject {
         let p = Process()
         p.executableURL = cli
         p.arguments = args
-        p.environment = Self.environment
+        p.environment = Self.environment(including: cli)
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
@@ -515,9 +550,10 @@ final class MagicAgent: ObservableObject {
         return String(data: data, encoding: .utf8) ?? ""
     }
 
-    private static var environment: [String: String] {
+    private static func environment(including cli: URL? = nil) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "")
+        let extra = cli.map { [$0.deletingLastPathComponent().path] } ?? []
+        env["PATH"] = AgentConnect.shared.resolvedPATH(including: extra)
         return env
     }
 
@@ -562,8 +598,36 @@ final class MagicAgent: ObservableObject {
             if !model(for: kind).isEmpty { p.arguments! += ["-m", model(for: kind)] }
             if !effort(for: kind).isEmpty { p.arguments! += ["-c", "model_reasoning_effort=\"\(effort(for: kind))\""] }
             p.arguments! += ["-"]
+        case .gemini:
+            // Isolated workspace settings pointing editroom MCP at this run's hidden draft URL.
+            let geminiDir = folder.appendingPathComponent(".gemini", isDirectory: true)
+            try? fm.createDirectory(at: geminiDir, withIntermediateDirectories: true)
+            let geminiConfig: [String: Any] = [
+                "mcpServers": [
+                    "editroom": [
+                        "httpUrl": url,
+                        "timeout": 300_000,
+                        "trust": true,
+                        "excludeTools": ["auto_edit", "import_media", "save_project", "export"],
+                    ],
+                ],
+                "mcp": [
+                    "allowed": ["editroom"],
+                ],
+            ]
+            if var data = try? JSONSerialization.data(withJSONObject: geminiConfig, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) {
+                data.append(0x0A)
+                try? data.write(to: geminiDir.appendingPathComponent("settings.json"), options: .atomic)
+            }
+            p.arguments = [
+                "-p", brief,
+                "--output-format", "stream-json",
+                "--approval-mode", "yolo",
+                "--allowed-mcp-server-names", "editroom",
+            ]
+            if !model(for: kind).isEmpty { p.arguments! += ["-m", model(for: kind)] }
         }
-        p.environment = Self.environment
+        p.environment = Self.environment(including: cli)
         let input = Pipe(), output = Pipe(), errors = Pipe()
         p.standardInput = input
         p.standardOutput = output
@@ -572,6 +636,8 @@ final class MagicAgent: ObservableObject {
         pending = Data()
         errorText = Data()
         lastMessage = ""
+        geminiMessageBuffer = ""
+        geminiSucceeded = false
         failure = nil
         output.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
@@ -597,7 +663,9 @@ final class MagicAgent: ObservableObject {
             alert("Couldn't start \(kind.name)", error.localizedDescription)
             return done()
         }
-        input.fileHandleForWriting.write(Data(brief.utf8))
+        if kind != .gemini {
+            input.fileHandleForWriting.write(Data(brief.utf8))
+        }
         try? input.fileHandleForWriting.close()
         process = p
     }
@@ -612,6 +680,7 @@ final class MagicAgent: ObservableObject {
             switch kind {
             case .claude: readClaude(json)
             case .chatgpt: readCodex(json)
+            case .gemini: readGemini(json)
             }
         }
     }
@@ -651,6 +720,56 @@ final class MagicAgent: ObservableObject {
         }
     }
 
+    private func readGemini(_ json: [String: Any]) {
+        switch json["type"] as? String {
+        case "tool_use":
+            let raw = (json["tool_name"] as? String) ?? (json["name"] as? String) ?? ""
+            let name = raw
+                .replacingOccurrences(of: "mcp__editroom__", with: "")
+                .replacingOccurrences(of: "editroom__", with: "")
+            if !name.isEmpty { toolCalled(name) }
+        case "message":
+            let role = (json["role"] as? String ?? "").lowercased()
+            guard role == "assistant" || role == "model" else { return }
+            let text: String
+            if let s = json["content"] as? String {
+                text = s
+            } else if let parts = json["content"] as? [[String: Any]] {
+                text = parts.compactMap { $0["text"] as? String }.joined()
+            } else {
+                return
+            }
+            if json["delta"] as? Bool == true {
+                geminiMessageBuffer += text
+                lastMessage = geminiMessageBuffer
+            } else if !text.isEmpty {
+                geminiMessageBuffer = text
+                lastMessage = text
+            }
+        case "result":
+            let status = (json["status"] as? String ?? "").lowercased()
+            if let response = json["response"] as? String, !response.isEmpty {
+                lastMessage = response
+            }
+            if status == "success" {
+                geminiSucceeded = true
+            } else if status == "error" || json["error"] != nil {
+                let msg = ((json["error"] as? [String: Any])?["message"] as? String)
+                    ?? (json["error"] as? String)
+                    ?? (json["message"] as? String)
+                    ?? "Gemini stopped."
+                failure = msg
+            }
+        case "error":
+            if (json["severity"] as? String)?.lowercased() == "warning" { return }
+            let msg = ((json["error"] as? [String: Any])?["message"] as? String)
+                ?? (json["message"] as? String)
+                ?? "Gemini stopped."
+            failure = msg
+        default: break
+        }
+    }
+
     private func toolCalled(_ tool: String) {
         guard let kind = agent else { return }
         log("MAGIC AI tool \(tool)")
@@ -685,10 +804,12 @@ final class MagicAgent: ObservableObject {
         done()
         if stopped { return log("MAGIC AI stopped") }
         let stderr = String(data: errorText, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        log(String(format: "MAGIC AI finished code %d in %.0fs, %d tool calls, %d edits; said: %@", code, seconds,
+        // Gemini CLI occasionally exits with 137 (SIGKILL during teardown) after already emitting a successful result.
+        let effectiveCode: Int32 = (kind == .gemini && code == 137 && failure == nil && (geminiSucceeded || !edits.isEmpty || !lastMessage.isEmpty)) ? 0 : code
+        log(String(format: "MAGIC AI finished code %d (effective %d) in %.0fs, %d tool calls, %d edits; said: %@", code, effectiveCode, seconds,
                    draft?.calls ?? 0, edits.count, lastMessage))
         if edits.isEmpty { MagicThinking.current?.end() }
-        if edits.isEmpty, failure != nil || code != 0, Self.signInExpired(failure ?? "") || Self.signInExpired(stderr) {
+        if edits.isEmpty, failure != nil || effectiveCode != 0, Self.signInExpired(failure ?? "") || Self.signInExpired(stderr) {
             log("MAGIC AI failure: signed out \(failure ?? "") \(stderr.suffix(400))")
             return signInAgain(kind)
         }
@@ -696,7 +817,7 @@ final class MagicAgent: ObservableObject {
             log("MAGIC AI failure: \(failure) \(stderr.suffix(400))")
             return alert("\(kind.name) couldn't make the edit", String(failure.prefix(600)))
         }
-        if edits.isEmpty, code != 0 {
+        if edits.isEmpty, effectiveCode != 0 {
             log("MAGIC AI failure: exit \(code) \(stderr.suffix(400))")
             return alert("\(kind.name) couldn't make the edit", String((stderr.isEmpty ? "It stopped (code \(code))." : stderr).suffix(600)))
         }
@@ -716,6 +837,10 @@ final class MagicAgent: ObservableObject {
 
     /// Signs in again, in the browser, with the same program Magic runs, and asks again.
     private func signInAgain(_ kind: Kind) {
+        if kind == .gemini {
+            alert("Sign in to Gemini", "Gemini CLI's sign-in on this Mac has expired or isn't set up. Run `gemini` in Terminal to sign in, then try again.")
+            return
+        }
         let ask = EditroomAlert()
         ask.messageText = "Sign in to \(kind.name) again"
         ask.informativeText = kind == .claude
@@ -724,7 +849,7 @@ final class MagicAgent: ObservableObject {
         ask.addButton(withTitle: "Sign In")
         ask.addButton(withTitle: "Cancel")
         guard ask.runModal() == .alertFirstButtonReturn,
-              let cli = kind == .claude ? AgentConnect.shared.claudeCLI : AgentConnect.shared.codexCLI else { return }
+              let cli = cli(for: kind) else { return }
         let retry = lastRun
         running = true
         stopped = false

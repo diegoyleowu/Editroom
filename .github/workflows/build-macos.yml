@@ -1,0 +1,52 @@
+name: Build macOS
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify bundled ffmpeg
+        run: |
+          test -f Vendor/ffmpeg/ffmpeg
+          chmod +x Vendor/ffmpeg/ffmpeg
+          ls -la Vendor/ffmpeg/ffmpeg
+          file Vendor/ffmpeg/ffmpeg
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build Editroom (Release, Ad-hoc signed)
+        run: |
+          xcodebuild build \
+            -project Editroom.xcodeproj \
+            -scheme Editroom \
+            -configuration Release \
+            -destination "platform=macOS,arch=arm64" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM=""
+
+      - name: Ad-hoc codesign and package
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release/Editroom.app"
+          test -d "$APP_PATH"
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          ditto -c -k --keepParent "$APP_PATH" Editroom.zip
+          ls -lh Editroom.zip
+
+      - name: Upload Editroom-macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Editroom-macOS
+          path: Editroom.zip
+          if-no-files-found: error

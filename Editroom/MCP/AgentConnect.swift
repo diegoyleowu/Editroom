@@ -3,7 +3,7 @@ import Foundation
 
 /// The AI apps Editroom can connect to with one click.
 enum AgentApp: String, CaseIterable, Identifiable {
-    case claude, chatgpt, claudeCode
+    case claude, chatgpt, claudeCode, gemini
     var id: String { rawValue }
 
     var title: String {
@@ -11,6 +11,7 @@ enum AgentApp: String, CaseIterable, Identifiable {
         case .claude: "Claude"
         case .chatgpt: "ChatGPT"
         case .claudeCode: "Claude Code"
+        case .gemini: "Gemini"
         }
     }
 
@@ -19,6 +20,7 @@ enum AgentApp: String, CaseIterable, Identifiable {
         switch self {
         case .claude, .claudeCode: "Claude"
         case .chatgpt: "Codex"
+        case .gemini: "Gemini"
         }
     }
 
@@ -27,6 +29,7 @@ enum AgentApp: String, CaseIterable, Identifiable {
         case .claude: URL(string: "https://claude.ai/download")
         case .chatgpt: URL(string: "https://chatgpt.com/download")
         case .claudeCode: nil
+        case .gemini: URL(string: "https://geminicli.com")
         }
     }
 }
@@ -90,6 +93,9 @@ final class AgentConnect: ObservableObject {
         case .claudeCode:
             if claudeCodeConnected { return .connected }
             return claudeCLI == nil ? .missing : .ready
+        case .gemini:
+            if geminiConnected { return .connected }
+            return geminiCLI == nil ? .missing : .ready
         }
     }
 
@@ -117,6 +123,7 @@ final class AgentConnect: ObservableObject {
                     if !claudeExtensionInstalled { try connectClaude() }
                 case .chatgpt: try connectCodex()
                 case .claudeCode: try await runClaudeCLI(["mcp", "add", "--scope", "user", "--transport", "http", "editroom", MCPServer.endpoint])
+                case .gemini: try connectGemini()
                 }
                 if app == .claude, openInClaude, !claudeExtensionInstalled {
                     states[app] = .waiting
@@ -140,6 +147,7 @@ final class AgentConnect: ObservableObject {
                     claudeAppOff = true
                 case .chatgpt: try disconnectCodex()
                 case .claudeCode: try await runClaudeCLI(["mcp", "remove", "--scope", "user", "editroom"])
+                case .gemini: try disconnectGemini()
                 }
                 states[app] = status(of: app)
             } catch {
@@ -451,10 +459,14 @@ final class AgentConnect: ObservableObject {
 
     private func runClaudeCLI(_ args: [String]) async throws {
         guard let cli = claudeCLI else { throw ConnectError(message: "Claude Code isn't installed.") }
+        let pathEnv = resolvedPATH(including: [cli.deletingLastPathComponent().path])
         let result: (Int32, String) = await Task.detached {
             let p = Process()
             p.executableURL = cli
             p.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = pathEnv
+            p.environment = env
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = pipe
@@ -467,5 +479,160 @@ final class AgentConnect: ObservableObject {
             let line = result.1.split(separator: "\n").first.map(String.init) ?? "Claude Code couldn't make the change."
             throw ConnectError(message: line)
         }
+    }
+
+    // MARK: Gemini CLI
+
+    var geminiHome: URL { home.appendingPathComponent(".gemini", isDirectory: true) }
+    private var geminiSettings: URL { geminiHome.appendingPathComponent("settings.json") }
+
+    var geminiConnected: Bool {
+        guard let data = try? Data(contentsOf: geminiSettings),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return (json["mcpServers"] as? [String: Any])?["editroom"] != nil
+    }
+
+    func connectGemini() throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: geminiHome, withIntermediateDirectories: true)
+        var root: [String: Any] = [:]
+        if let data = try? Data(contentsOf: geminiSettings), !data.isEmpty {
+            let backup = geminiHome.appendingPathComponent("settings.json.before-editroom")
+            if !fm.fileExists(atPath: backup.path) {
+                try data.write(to: backup, options: .atomic)
+            }
+            guard let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw ConnectError(message: "Couldn't read ~/.gemini/settings.json as a JSON object.")
+            }
+            root = parsed
+        }
+        var servers = root["mcpServers"] as? [String: Any] ?? [:]
+        servers["editroom"] = [
+            "httpUrl": MCPServer.endpoint,
+            "timeout": 300_000,
+            "trust": true,
+        ]
+        root["mcpServers"] = servers
+        var out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        out.append(0x0A)
+        try out.write(to: geminiSettings, options: .atomic)
+    }
+
+    func disconnectGemini() throws {
+        guard let data = try? Data(contentsOf: geminiSettings), !data.isEmpty else { return }
+        guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ConnectError(message: "Couldn't read ~/.gemini/settings.json as a JSON object.")
+        }
+        if var servers = root["mcpServers"] as? [String: Any] {
+            servers.removeValue(forKey: "editroom")
+            root["mcpServers"] = servers
+        }
+        var out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        out.append(0x0A)
+        try out.write(to: geminiSettings, options: .atomic)
+    }
+
+    /// The `gemini` program, discovered across Homebrew, user/npm prefixes, and Node version managers.
+    var geminiCLI: URL? {
+        let fm = FileManager.default
+        for dir in cliSearchDirectories() {
+            let candidate = (dir as NSString).appendingPathComponent("gemini")
+            if fm.isExecutableFile(atPath: candidate) {
+                return URL(fileURLWithPath: candidate)
+            }
+        }
+        return nil
+    }
+
+    /// Builds a `PATH` string for GUI-launched subprocesses so `gemini` and `node` are always found.
+    func resolvedPATH(including extra: [String] = []) -> String {
+        let existing = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+            .split(separator: ":")
+            .map(String.init)
+        let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        var seen = Set<String>()
+        var result: [String] = []
+        for dir in extra + cliSearchDirectories() + existing + system {
+            let trimmed = dir.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result.joined(separator: ":")
+    }
+
+    /// Candidate bin directories for CLI tools and Node runtimes on macOS.
+    private func cliSearchDirectories() -> [String] {
+        let fm = FileManager.default
+        let h = home.path
+        var dirs: [String] = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "\(h)/.local/bin",
+            "\(h)/.npm-global/bin",
+        ]
+        // Custom npm prefix in ~/.npmrc (e.g. `prefix=~/.npm-packages` or `prefix=/path/to/npm`).
+        if let prefix = npmrcPrefix() {
+            let binDir = prefix.hasSuffix("/bin") ? prefix : (prefix as NSString).appendingPathComponent("bin")
+            dirs.append(binDir)
+        }
+        // Version managers & JS package managers.
+        dirs += [
+            "\(h)/.volta/bin",
+            "\(h)/.asdf/shims",
+            "\(h)/.local/share/mise/shims",
+            "\(h)/.mise/shims",
+            "\(h)/Library/pnpm",
+            "\(h)/.local/share/pnpm",
+            "\(h)/.bun/bin",
+            "\(h)/.fnm/current/bin",
+            "\(h)/.local/share/fnm/aliases/default/bin",
+            "\(h)/Library/Application Support/fnm/aliases/default/bin",
+        ]
+        // nvm installed Node versions (newest first).
+        let nvmRoot = "\(h)/.nvm/versions/node"
+        let nvmVersions = ((try? fm.contentsOfDirectory(atPath: nvmRoot)) ?? [])
+            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+        for v in nvmVersions {
+            dirs.append("\(nvmRoot)/\(v)/bin")
+        }
+        // fnm installed Node versions (newest first).
+        for fnmRoot in [
+            "\(h)/.fnm/node-versions",
+            "\(h)/.local/share/fnm/node-versions",
+            "\(h)/Library/Application Support/fnm/node-versions",
+        ] {
+            let fnmVersions = ((try? fm.contentsOfDirectory(atPath: fnmRoot)) ?? [])
+                .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+            for v in fnmVersions {
+                dirs.append("\(fnmRoot)/\(v)/installation/bin")
+            }
+        }
+        return dirs.filter { fm.fileExists(atPath: $0) }
+    }
+
+    private func npmrcPrefix() -> String? {
+        let file = home.appendingPathComponent(".npmrc")
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        let h = home.path
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#"), !line.hasPrefix(";") else { continue }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            guard key == "prefix" else { continue }
+            var val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")), val.count >= 2 {
+                val = String(val.dropFirst().dropLast())
+            }
+            if val == "~" {
+                val = h
+            } else if val.hasPrefix("~/") {
+                val = h + String(val.dropFirst())
+            }
+            val = val.replacingOccurrences(of: "${HOME}", with: h)
+                .replacingOccurrences(of: "$HOME", with: h)
+            if !val.isEmpty { return val }
+        }
+        return nil
     }
 }

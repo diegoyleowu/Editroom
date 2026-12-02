@@ -604,7 +604,7 @@ private struct MagicSettings: View {
 
     /// Claude Code only when it's on this Mac.
     private var apps: [AgentApp] {
-        [.chatgpt, .claude, .claudeCode].filter { $0 != .claudeCode || connect.states[$0] != .missing }
+        [.chatgpt, .claude, .claudeCode, .gemini].filter { $0 != .claudeCode || connect.states[$0] != .missing }
     }
 
     var body: some View {
@@ -616,7 +616,7 @@ private struct MagicSettings: View {
                     SectionLabel(text: "Magic")
                     VStack(spacing: 0) {
                         ToggleRow(title: "Enable Magic",
-                                  note: "Magic makes an edit for you: a quick cut on this Mac, or one Claude or ChatGPT works out from what you ask. Off hides the Magic button.",
+                                  note: "Magic makes an edit for you: a quick cut on this Mac, or one Claude, ChatGPT or Gemini works out from what you ask. Off hides the Magic button.",
                                   isOn: $magicEnabled, boxed: false)
                         Divider().overlay(Theme.stroke)
                         ToggleRow(title: "Show Magic at work",
@@ -637,7 +637,7 @@ private struct MagicSettings: View {
                         }
                     }
                     .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.field))
-                    Text("Connected apps use your own Claude or ChatGPT plan; no API key needed. Disconnecting stops Editroom answering that app, for Magic and for edits you ask for in the app.")
+                    Text("Connected apps use your own Claude, ChatGPT or Gemini plan; no API key needed. Disconnecting stops Editroom answering that app, for Magic and for edits you ask for in the app.")
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.textFaint)
                         .fixedSize(horizontal: false, vertical: true)
@@ -767,6 +767,7 @@ private struct AppRow: View {
         let id: String? = switch app {
         case .claude, .claudeCode: AgentConnect.claudeBundleID
         case .chatgpt: AgentConnect.chatgptBundleIDs.first { AgentConnect.appURL($0) != nil }
+        case .gemini: nil
         }
         guard let id, let url = AgentConnect.appURL(id) else { return nil }
         return NSWorkspace.shared.icon(forFile: url.path)
@@ -774,6 +775,7 @@ private struct AppRow: View {
 
     private var note: String {
         switch (app, state) {
+        case (.gemini, .missing): "Gemini CLI isn't installed on this Mac."
         case (_, .missing): "Not on this Mac."
         case (_, .working): "One moment…"
         case (_, .failed(let message)): message
@@ -787,6 +789,8 @@ private struct AppRow: View {
         case (.chatgpt, .connected): "Connected. ChatGPT can edit here, and Magic can use it."
         case (.claudeCode, .ready): "Adds Editroom to Claude Code for all your projects."
         case (.claudeCode, .connected): "Connected. New Claude Code sessions can edit here."
+        case (.gemini, .ready): "Adds Editroom to Gemini CLI (~/.gemini/settings.json)."
+        case (.gemini, .connected): "Connected. Gemini CLI can edit here, and Magic can use it."
         default: ""
         }
     }
@@ -794,7 +798,9 @@ private struct AppRow: View {
     var body: some View {
         HStack(spacing: 12) {
             Group {
-                if let icon { Image(nsImage: icon).resizable() } else {
+                if let icon { Image(nsImage: icon).resizable() } else if app == .gemini {
+                    AppLogo(kind: .gemini, size: 32)
+                } else {
                     RoundedRectangle(cornerRadius: 7).fill(Theme.raised)
                 }
             }

@@ -184,6 +184,7 @@ final class MCPServer: ObservableObject {
         if s.contains("claude") { return "Claude" }
         if s.contains("codex") { return "Codex" }
         if s.contains("chatgpt") || s.contains("openai") { return "ChatGPT" }
+        if s.contains("gemini") { return "Gemini" }
         let words = raw.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
         return words.prefix(1).uppercased() + words.dropFirst()
     }
