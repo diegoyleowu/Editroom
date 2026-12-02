@@ -103,11 +103,11 @@ final class MagicAgent: ObservableObject {
         switch kind {
         case .claude: return AgentConnect.shared.claudeCLI
         case .chatgpt: return AgentConnect.shared.codexCLI
-        case .gemini: return AgentConnect.shared.geminiCLI
+        case .gemini: return AgentConnect.shared.preferredGeminiCLI
         }
     }
 
-    /// The program Magic runs is on this Mac: Claude Code, Codex, or Gemini CLI.
+    /// The program Magic runs is on this Mac: Claude Code, Codex, or Antigravity / Gemini CLI.
     func runnable(_ kind: Kind) -> Bool {
         cli(for: kind) != nil
     }
@@ -117,7 +117,7 @@ final class MagicAgent: ObservableObject {
         switch kind {
         case .claude: return AgentConnect.appURL(AgentConnect.claudeBundleID) != nil || AgentConnect.shared.claudeCLI != nil
         case .chatgpt: return AgentConnect.chatgptBundleIDs.contains { AgentConnect.appURL($0) != nil } || AgentConnect.shared.codexCLI != nil
-        case .gemini: return AgentConnect.shared.geminiCLI != nil
+        case .gemini: return AgentConnect.shared.preferredGeminiCLI != nil
         }
     }
 
@@ -176,6 +176,16 @@ final class MagicAgent: ObservableObject {
                                    defaultEffort: m?["default_reasoning_level"] as? String ?? "medium")
             }
         case .gemini:
+            if AgentConnect.shared.agyCLI != nil {
+                return [
+                    ModelOption(id: "", name: "Auto", blurb: "Default", efforts: [], defaultEffort: ""),
+                    ModelOption(id: "gemini-4-neon-high", name: "Gemini 4 Neon", blurb: "Best edits", efforts: [], defaultEffort: ""),
+                    ModelOption(id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Med)", blurb: "Balanced", efforts: [], defaultEffort: ""),
+                    ModelOption(id: "gemini-4-carbon-medium", name: "Gemini 4 Carbon", blurb: "Fast", efforts: [], defaultEffort: ""),
+                    ModelOption(id: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen", blurb: "Fastest", efforts: [], defaultEffort: ""),
+                    ModelOption(id: "gemini-pro-orchestrator-argon", name: "Gemini 4 Argon", blurb: "Orchestrator", efforts: [], defaultEffort: ""),
+                ]
+            }
             return [
                 ModelOption(id: "", name: "Auto", blurb: "Default", efforts: [], defaultEffort: ""),
                 ModelOption(id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", blurb: "Best edits", efforts: [], defaultEffort: ""),
@@ -602,10 +612,14 @@ final class MagicAgent: ObservableObject {
             // Isolated workspace settings pointing editroom MCP at this run's hidden draft URL.
             let geminiDir = folder.appendingPathComponent(".gemini", isDirectory: true)
             try? fm.createDirectory(at: geminiDir, withIntermediateDirectories: true)
+            let isAgy = cli.lastPathComponent == "agy"
             let geminiConfig: [String: Any] = [
                 "mcpServers": [
                     "editroom": [
+                        "type": "http",
+                        "url": url,
                         "httpUrl": url,
+                        "serverUrl": url,
                         "timeout": 300_000,
                         "trust": true,
                         "excludeTools": ["auto_edit", "import_media", "save_project", "export"],
@@ -615,17 +629,29 @@ final class MagicAgent: ObservableObject {
                     "allowed": ["editroom"],
                 ],
             ]
+            let settingsFile = geminiDir.appendingPathComponent("settings.json")
             if var data = try? JSONSerialization.data(withJSONObject: geminiConfig, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) {
                 data.append(0x0A)
-                try? data.write(to: geminiDir.appendingPathComponent("settings.json"), options: .atomic)
+                try? data.write(to: settingsFile, options: .atomic)
             }
-            p.arguments = [
-                "-p", brief,
-                "--output-format", "stream-json",
-                "--approval-mode", "yolo",
-                "--allowed-mcp-server-names", "editroom",
-            ]
-            if !model(for: kind).isEmpty { p.arguments! += ["-m", model(for: kind)] }
+            if isAgy {
+                p.arguments = [
+                    "-p", brief,
+                    "--output-format", "stream-json",
+                    "--dangerously-skip-permissions",
+                    "--mode", "auto",
+                    "--settings", settingsFile.path,
+                ]
+                if !model(for: kind).isEmpty { p.arguments! += ["--model", model(for: kind)] }
+            } else {
+                p.arguments = [
+                    "-p", brief,
+                    "--output-format", "stream-json",
+                    "--approval-mode", "yolo",
+                    "--allowed-mcp-server-names", "editroom",
+                ]
+                if !model(for: kind).isEmpty { p.arguments! += ["-m", model(for: kind)] }
+            }
         }
         p.environment = Self.environment(including: cli)
         let input = Pipe(), output = Pipe(), errors = Pipe()
@@ -721,6 +747,51 @@ final class MagicAgent: ObservableObject {
     }
 
     private func readGemini(_ json: [String: Any]) {
+        // Antigravity CLI (`agy`) emits `{"event": "step_update" | "result" | "error", ...}`.
+        if let event = json["event"] as? String {
+            switch event {
+            case "step_update":
+                guard let update = json["step_update"] as? [String: Any] else { return }
+                let stepType = (update["step_type"] as? String ?? "").lowercased()
+                if stepType == "agent_response", let delta = update["text_delta"] as? String {
+                    geminiMessageBuffer += delta
+                    lastMessage = geminiMessageBuffer
+                } else if stepType.contains("mcp") || stepType.contains("tool") {
+                    let raw = (update["tool_name"] as? String)
+                        ?? (update["name"] as? String)
+                        ?? ((update["tool_call"] as? [String: Any])?["name"] as? String)
+                        ?? ""
+                    let name = raw
+                        .replacingOccurrences(of: "mcp__editroom__", with: "")
+                        .replacingOccurrences(of: "editroom__", with: "")
+                    if !name.isEmpty { toolCalled(name) }
+                }
+            case "result":
+                let res = json["result"] as? [String: Any] ?? [:]
+                let status = (res["status"] as? String ?? "").lowercased()
+                if let response = res["response"] as? String, !response.isEmpty {
+                    lastMessage = response
+                }
+                if status == "success" {
+                    geminiSucceeded = true
+                } else if status == "error" || status == "failed" || res["error"] != nil {
+                    let msg = ((res["error"] as? [String: Any])?["message"] as? String)
+                        ?? (res["error"] as? String)
+                        ?? (res["message"] as? String)
+                        ?? "Gemini stopped."
+                    failure = msg
+                }
+            case "error":
+                let msg = ((json["error"] as? [String: Any])?["message"] as? String)
+                    ?? (json["message"] as? String)
+                    ?? "Gemini stopped."
+                failure = msg
+            default: break
+            }
+            return
+        }
+
+        // Legacy Gemini CLI (`gemini`) emits `{"type": "tool_use" | "message" | "result" | "error", ...}`.
         switch json["type"] as? String {
         case "tool_use":
             let raw = (json["tool_name"] as? String) ?? (json["name"] as? String) ?? ""

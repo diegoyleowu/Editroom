@@ -95,7 +95,7 @@ final class AgentConnect: ObservableObject {
             return claudeCLI == nil ? .missing : .ready
         case .gemini:
             if geminiConnected { return .connected }
-            return geminiCLI == nil ? .missing : .ready
+            return preferredGeminiCLI == nil ? .missing : .ready
         }
     }
 
@@ -123,7 +123,11 @@ final class AgentConnect: ObservableObject {
                     if !claudeExtensionInstalled { try connectClaude() }
                 case .chatgpt: try connectCodex()
                 case .claudeCode: try await runClaudeCLI(["mcp", "add", "--scope", "user", "--transport", "http", "editroom", MCPServer.endpoint])
-                case .gemini: try connectGemini()
+                case .gemini:
+                    try connectGemini()
+                    if let agy = agyCLI {
+                        try await runCLI(agy, ["mcp", "add", "--type", "http", "editroom", MCPServer.endpoint], label: "Antigravity CLI")
+                    }
                 }
                 if app == .claude, openInClaude, !claudeExtensionInstalled {
                     states[app] = .waiting
@@ -147,7 +151,11 @@ final class AgentConnect: ObservableObject {
                     claudeAppOff = true
                 case .chatgpt: try disconnectCodex()
                 case .claudeCode: try await runClaudeCLI(["mcp", "remove", "--scope", "user", "editroom"])
-                case .gemini: try disconnectGemini()
+                case .gemini:
+                    try disconnectGemini()
+                    if let agy = agyCLI {
+                        try? await runCLI(agy, ["mcp", "remove", "editroom"], label: "Antigravity CLI")
+                    }
                 }
                 states[app] = status(of: app)
             } catch {
@@ -459,6 +467,10 @@ final class AgentConnect: ObservableObject {
 
     private func runClaudeCLI(_ args: [String]) async throws {
         guard let cli = claudeCLI else { throw ConnectError(message: "Claude Code isn't installed.") }
+        try await runCLI(cli, args, label: "Claude Code")
+    }
+
+    private func runCLI(_ cli: URL, _ args: [String], label: String) async throws {
         let pathEnv = resolvedPATH(including: [cli.deletingLastPathComponent().path])
         let result: (Int32, String) = await Task.detached {
             let p = Process()
@@ -476,12 +488,12 @@ final class AgentConnect: ObservableObject {
             return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
         }.value
         guard result.0 == 0 else {
-            let line = result.1.split(separator: "\n").first.map(String.init) ?? "Claude Code couldn't make the change."
+            let line = result.1.split(separator: "\n").first.map(String.init) ?? "\(label) couldn't make the change."
             throw ConnectError(message: line)
         }
     }
 
-    // MARK: Gemini CLI
+    // MARK: Gemini / Antigravity CLI
 
     var geminiHome: URL { home.appendingPathComponent(".gemini", isDirectory: true) }
     private var geminiSettings: URL { geminiHome.appendingPathComponent("settings.json") }
@@ -532,6 +544,18 @@ final class AgentConnect: ObservableObject {
         try out.write(to: geminiSettings, options: .atomic)
     }
 
+    /// Antigravity CLI (`agy`), the successor to Gemini CLI for individual & Google One accounts.
+    var agyCLI: URL? {
+        let fm = FileManager.default
+        for dir in cliSearchDirectories() {
+            let candidate = (dir as NSString).appendingPathComponent("agy")
+            if fm.isExecutableFile(atPath: candidate) {
+                return URL(fileURLWithPath: candidate)
+            }
+        }
+        return nil
+    }
+
     /// The `gemini` program, discovered across Homebrew, user/npm prefixes, and Node version managers.
     var geminiCLI: URL? {
         let fm = FileManager.default
@@ -543,6 +567,9 @@ final class AgentConnect: ObservableObject {
         }
         return nil
     }
+
+    /// Prefers Antigravity CLI (`agy`) when installed, falling back to `gemini`.
+    var preferredGeminiCLI: URL? { agyCLI ?? geminiCLI }
 
     /// Builds a `PATH` string for GUI-launched subprocesses so `gemini` and `node` are always found.
     func resolvedPATH(including extra: [String] = []) -> String {
