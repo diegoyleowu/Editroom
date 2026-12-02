@@ -181,11 +181,18 @@ enum SourceColor: Equatable {
     }
 
     private static func multiply(_ a: Matrix, _ b: Matrix) -> Matrix {
-        (0..<3).map { r in
-            (0..<3).map { c in
-                a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c]
+        var out: Matrix = []
+        for r in 0..<3 {
+            var row: [Double] = []
+            for c in 0..<3 {
+                let p0: Double = a[r][0] * b[0][c]
+                let p1: Double = a[r][1] * b[1][c]
+                let p2: Double = a[r][2] * b[2][c]
+                row.append(p0 + p1 + p2)
             }
+            out.append(row)
         }
+        return out
     }
 
     private static func inverse(_ m: Matrix) -> Matrix {

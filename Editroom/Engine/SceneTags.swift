@@ -302,7 +302,9 @@ final class SceneTagStore: ObservableObject {
         let pickCount = min(frames.count, min(6, max(2, Int(duration / 3))))
         var pickSet = Set<Int>()
         for i in 0..<pickCount {
-            let idx = min(frames.count - 1, Int((Double(i) + 0.5) * Double(frames.count) / Double(pickCount)))
+            let num: Double = Double(i) + 0.5
+            let scaled: Double = num * Double(frames.count) / Double(pickCount)
+            let idx: Int = min(frames.count - 1, Int(scaled))
             pickSet.insert(idx)
         }
         let pickIndices = pickSet.sorted()
