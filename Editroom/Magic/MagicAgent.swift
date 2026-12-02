@@ -469,10 +469,15 @@ final class MagicAgent: ObservableObject {
             let d = MCPDraft.open(model.project, model: model)
             d.playhead = pointers.playhead
             draft = d
+            let draftURL = "\(endpoint)?draft=\(d.token)"
+            if kind == .gemini, cli.lastPathComponent == "agy" {
+                _ = await run(cli, ["mcp", "add", "--type", "http", "editroom", draftURL])
+                guard !stopped else { return done() }
+            }
             status = "\(kind.name) is thinking"
             // The thinking show, driven by its tool calls (see MCPHandler).
             MagicThinking.begin(model: model, name: kind.name, color: MCPTools.color(for: kind.name))
-            launch(kind, cli, url: "\(endpoint)?draft=\(d.token)", brief: Self.brief(request: request, project: model.project, pointers: pointers))
+            launch(kind, cli, url: draftURL, brief: Self.brief(request: request, project: model.project, pointers: pointers))
         }
     }
 
@@ -486,6 +491,7 @@ final class MagicAgent: ObservableObject {
     }
 
     private func done() {
+        let restoreAgy = (agent == .gemini) ? AgentConnect.shared.agyCLI : nil
         draft?.close()
         draft = nil
         process = nil
@@ -493,6 +499,19 @@ final class MagicAgent: ObservableObject {
         status = nil
         if startedServer, !MCPServer.shared.enabled { MCPServer.shared.stop() }
         startedServer = false
+        if let agy = restoreAgy, AgentConnect.shared.geminiConnected {
+            let env = Self.environment(including: agy)
+            Task.detached {
+                let p = Process()
+                p.executableURL = agy
+                p.arguments = ["mcp", "add", "--type", "http", "editroom", MCPServer.endpoint]
+                p.environment = env
+                p.standardOutput = Pipe()
+                p.standardError = Pipe()
+                try? p.run()
+                p.waitUntilExit()
+            }
+        }
     }
 
     /// Magic needs Editroom's connection even when other apps aren't allowed in (AI Agents off).
@@ -640,7 +659,6 @@ final class MagicAgent: ObservableObject {
                     "--output-format", "stream-json",
                     "--dangerously-skip-permissions",
                     "--mode", "auto",
-                    "--settings", settingsFile.path,
                 ]
                 if !model(for: kind).isEmpty { p.arguments! += ["--model", model(for: kind)] }
             } else {
